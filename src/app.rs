@@ -106,6 +106,15 @@ pub struct SyncPlayApp {
     /// Cleared by a manual Play/Pause. Used to resume a live stream that
     /// was paused before its live check finished.
     paused_by_buffering: bool,
+    /// When the current live buffering episode started. Armed by
+    /// `on_mpv_buffering` on a live stream and cleared when buffering
+    /// ends. The stall watchdog uses it to tell a brief HLS hiccup
+    /// from a cache underrun that is not recovering on its own.
+    live_buffering_since: Option<Instant>,
+    /// When the stall watchdog last reloaded a stalled live stream.
+    /// Reloads are throttled so a genuinely dead network cannot
+    /// spin a reload loop.
+    last_live_stall_recovery: Option<Instant>,
     live_check_tx: Sender<(String, bool)>,
     live_check_rx: Receiver<(String, bool)>,
 }
@@ -202,6 +211,8 @@ impl SyncPlayApp {
             is_live: false,
             live_check_pending: false,
             paused_by_buffering: false,
+            live_buffering_since: None,
+            last_live_stall_recovery: None,
             live_check_tx,
             live_check_rx,
         }
@@ -329,6 +340,18 @@ impl SyncPlayApp {
         self.is_live || self.live_check_pending
     }
 
+    /// yt-dlp format selector for a URL: the 720p60-capped live
+    /// selector for live-looking URLs, full quality for everything
+    /// else. The optimistic heuristic is the signal here — the async
+    /// yt-dlp live check has not answered yet at play time.
+    fn ytdl_format_for_url(url: &str) -> &'static str {
+        if Self::looks_like_live_url(url) {
+            crate::mpv::LIVE_YTDL_FORMAT
+        } else {
+            crate::mpv::VOD_YTDL_FORMAT
+        }
+    }
+
     fn toggle_playback(&mut self) {
         if self.video_loading {
             self.video_loading = false;
@@ -336,6 +359,7 @@ impl SyncPlayApp {
             self.pending_pause_apply_at = None;
         }
         self.is_buffering = false;
+        self.live_buffering_since = None;
         self.paused_by_buffering = false;
         self.recovery_attempts = 0;
 
@@ -407,6 +431,7 @@ impl SyncPlayApp {
 
         if let Some(ref mut player) = self.player {
             player.set_pause(true);
+            player.set_ytdl_format(Self::ytdl_format_for_url(url));
             player.play(url);
         }
     }
@@ -524,6 +549,7 @@ impl SyncPlayApp {
         self.is_live = Self::looks_like_live_url(&url);
         self.live_check_pending = true;
         self.paused_by_buffering = false;
+        self.live_buffering_since = None;
         self.media_title = None;
         self.current_playing_url = Some(url.clone());
         self.current_time = 0.0;
@@ -537,6 +563,7 @@ impl SyncPlayApp {
         if let Some(ref mut player) = self.player {
             player.set_pause(true);
             player.stop();
+            player.set_ytdl_format(Self::ytdl_format_for_url(&url));
             player.play(&url);
         }
 
@@ -573,6 +600,7 @@ impl SyncPlayApp {
 
                 let has_url = resume_url.is_some();
                 if let Some(ref url) = resume_url {
+                    p.set_ytdl_format(Self::ytdl_format_for_url(url));
                     p.play(url);
                     self.is_live = Self::looks_like_live_url(url);
                     self.live_check_pending = true;
@@ -869,6 +897,22 @@ impl SyncPlayApp {
 
     fn on_mpv_buffering(&mut self, buffering: bool) {
         self.is_buffering = buffering;
+        if buffering {
+            // Arm the live stall watchdog: a live stream whose cache
+            // has drained is stalling, and mpv may take seconds to a
+            // minute to refetch segments on its own. Do not arm while
+            // the stream is still loading — the initial HLS buffering
+            // is expected, and `complete_video_loading` arms it
+            // afterwards if the stream is still stalled.
+            if self.is_live_or_pending()
+                && !self.video_loading
+                && self.live_buffering_since.is_none()
+            {
+                self.live_buffering_since = Some(Instant::now());
+            }
+        } else {
+            self.live_buffering_since = None;
+        }
         if buffering
             && !self.is_live_or_pending()
             && !self.video_loading
@@ -902,7 +946,13 @@ impl SyncPlayApp {
 
     fn on_mpv_playback_error(&mut self) {
         if let Some(url) = self.current_playing_url.clone() {
-            if self.recovery_attempts >= 3 {
+            // The 3-attempt cap applies to VODs only. Live HLS streams
+            // error repeatedly while the cache starves (a slow segment
+            // download looks like a playback error), and capping them
+            // strands the stream paused forever with nothing resuming
+            // it. Live streams keep recovering; a manual pause/play
+            // resets the counter.
+            if !self.is_live_or_pending() && self.recovery_attempts >= 3 {
                 warn!(
                     "MPV reported playback error on {} after {} recovery attempts; stopping auto-recovery",
                     url, self.recovery_attempts
@@ -913,7 +963,7 @@ impl SyncPlayApp {
                 self.is_paused = true;
                 return;
             }
-            self.recovery_attempts += 1;
+            self.recovery_attempts = self.recovery_attempts.saturating_add(1);
             // Live streams: recover in the state they were in. Forcing a
             // pause here used to strand a live HLS stream paused forever:
             // `complete_video_loading` applies `pending_pause == Some(true)`
@@ -984,7 +1034,65 @@ impl SyncPlayApp {
             } else {
                 self.pending_pause_apply_at = Some(Instant::now() + Duration::from_millis(300));
             }
+            // A stall can start while the stream is still loading
+            // (buffering during load never armed the watchdog). If
+            // mpv is still buffering now that loading is done, arm
+            // it with a fresh timestamp so the stream gets a full
+            // grace period before the watchdog reloads it.
+            if self.is_buffering
+                && self.is_live_or_pending()
+                && self.live_buffering_since.is_none()
+            {
+                self.live_buffering_since = Some(Instant::now());
+            }
         }
+    }
+
+    /// Live cache-underrun watchdog, checked every frame from
+    /// `process_background_events` (the UI repaints at 20 Hz).
+    ///
+    /// Confirmed behaviour on Linux: a live stream starts playing,
+    /// then its cache drains to 0 and it stalls — and only fetches
+    /// more cache after a few seconds to a minute. That is a
+    /// recurring segment-fetch stall, not a one-time startup pause:
+    /// mpv/ffmpeg's own HLS playlist/segment refetch can sit for a
+    /// long time on a stalled fetch (its reconnect backoff caps at
+    /// `reconnect_delay_max`, and the HLS demuxer waits for the
+    /// playlist to advance). Instead of waiting that out, reload
+    /// the stream once it has been stalled for 3s: a fresh yt-dlp
+    /// extraction gives a fresh HLS playlist/token and restarts the
+    /// segment fetch immediately. Reloads are throttled to one per
+    /// 15s so a genuinely dead network cannot spin a reload loop,
+    /// and VODs never trigger this — their buffering pauses the
+    /// room by design and resumes via the normal path.
+    fn check_live_stall_recovery(&mut self) {
+        let Some(since) = self.live_buffering_since else {
+            return;
+        };
+        if !self.is_live_or_pending() || !self.is_buffering || self.video_loading {
+            return;
+        }
+        if since.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        if let Some(last) = self.last_live_stall_recovery {
+            if last.elapsed() < Duration::from_secs(15) {
+                return;
+            }
+        }
+        let Some(url) = self.current_playing_url.clone() else {
+            return;
+        };
+        warn!(
+            "Live stream stalled on cache underrun for {:.1}s; reloading stream instead of waiting for segment refetch",
+            since.elapsed().as_secs_f32()
+        );
+        self.last_live_stall_recovery = Some(Instant::now());
+        // Keep `live_buffering_since`: if the stream is still
+        // stalled after this reload, the 15s throttle above governs
+        // the next one — a fresh buffering event is not required.
+        let target_pause = self.is_paused;
+        self.recover_stream(&url, self.current_time, target_pause);
     }
 
     fn apply_pending_pause(&mut self) {
@@ -1048,17 +1156,36 @@ impl SyncPlayApp {
     fn poll_live_check_results(&mut self) {
         while let Ok((url, is_live)) = self.live_check_rx.try_recv() {
             if self.current_playing_url.as_deref() == Some(url.as_str()) {
-                let was_live = self.is_live;
-                self.is_live = is_live;
+                // Trust the URL heuristic over a failed live check:
+                // the yt-dlp check (`--dump-single-json
+                // --flat-playlist`) fails intermittently on live
+                // streams (IncompleteRead, empty output), and a false
+                // result used to flip `is_live` off — after which a
+                // buffering pause had no resume path. A Twitch/Kick
+                // channel page or YouTube /live/ URL is live by
+                // construction, so a false check cannot override it.
+                // Only a URL that does not look live takes `false`.
+                let looks_live = Self::looks_like_live_url(&url);
+                let effective_live = is_live || looks_live;
+                if looks_live && !is_live {
+                    info!(
+                        "Livestream check for {} returned false, but URL looks live; keeping is_live=true",
+                        url
+                    );
+                }
+                self.is_live = effective_live;
                 self.live_check_pending = false;
-                info!("Livestream check for {}: is_live={}", url, is_live);
+                info!("Livestream check for {}: is_live={}", url, effective_live);
                 // The stream turned out to be live, but it was already
                 // paused by a buffering event that fired before this
                 // check returned. Resume it — a manual pause is never
                 // recorded as `paused_by_buffering`, so this cannot
                 // override something the user paused on purpose.
-                if is_live
-                    && !was_live
+                // Resume whenever the stream is live and was paused by
+                // buffering, even if `is_live` did not change in this
+                // call (e.g. the check returned false on a live URL
+                // that was already optimistically marked live).
+                if effective_live
                     && self.paused_by_buffering
                     && !self.video_loading
                     && self.is_paused
@@ -1098,6 +1225,11 @@ impl SyncPlayApp {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
+
+        // Live cache-underrun watchdog: reload a live stream that
+        // has been stalled on buffering for 3s+ instead of waiting
+        // seconds to a minute for mpv's own segment refetch.
+        self.check_live_stall_recovery();
 
         // Poll async yt-dlp live stream detection results
         self.poll_live_check_results();
@@ -3555,5 +3687,206 @@ mod tests {
         assert!(app.is_live);
         assert!(!app.is_paused);
         assert!(!app.paused_by_buffering);
+    }
+
+    #[test]
+    fn test_live_urls_get_720p_format_and_vods_keep_full_quality() {
+        // Live channel pages get the 720p60-capped selector so a
+        // ~8.6 Mbps 1080p60 source cannot starve mpv's cache.
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://www.twitch.tv/summit1g"),
+            crate::mpv::LIVE_YTDL_FORMAT
+        );
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://kick.com/xqc"),
+            crate::mpv::LIVE_YTDL_FORMAT
+        );
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://www.youtube.com/live/abc123"),
+            crate::mpv::LIVE_YTDL_FORMAT
+        );
+        assert!(crate::mpv::LIVE_YTDL_FORMAT.contains("height<=720"));
+        assert!(crate::mpv::LIVE_YTDL_FORMAT.contains("fps<=60"));
+        // VODs / clips / plain files keep the uncapped selector.
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://www.twitch.tv/videos/123456789"),
+            crate::mpv::VOD_YTDL_FORMAT
+        );
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://www.youtube.com/watch?v=abc123"),
+            crate::mpv::VOD_YTDL_FORMAT
+        );
+        assert_eq!(
+            SyncPlayApp::ytdl_format_for_url("https://example.com/video.mp4"),
+            crate::mpv::VOD_YTDL_FORMAT
+        );
+        assert_eq!(
+            crate::mpv::VOD_YTDL_FORMAT,
+            "(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best"
+        );
+    }
+
+    #[test]
+    fn test_false_live_check_on_live_url_keeps_live_and_resumes() {
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        // Buffering pauses us while live was (wrongly) not yet known.
+        app.current_playing_url = Some("https://twitch.tv/example".to_string());
+        app.is_live = false;
+        app.live_check_pending = false;
+        app.video_loading = false;
+        app.is_paused = false;
+        app.on_mpv_buffering(true);
+        assert!(app.is_paused);
+        assert!(app.paused_by_buffering);
+
+        // The yt-dlp live check fails intermittently and reports
+        // false for this live channel page. The URL heuristic must
+        // win: stay live, and resume the buffering-paused stream
+        // even though `is_live` was already optimistically true at
+        // play time and did not change in this call.
+        app.live_check_pending = true;
+        let _ = app
+            .live_check_tx
+            .send(("https://twitch.tv/example".to_string(), false));
+        app.poll_live_check_results();
+        assert!(app.is_live);
+        assert!(!app.live_check_pending);
+        assert!(!app.is_paused);
+        assert!(!app.paused_by_buffering);
+    }
+
+    #[test]
+    fn test_false_live_check_on_vod_url_applies_false() {
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        app.current_playing_url = Some("https://example.com/video.mp4".to_string());
+        app.is_live = false;
+        app.live_check_pending = true;
+        let _ = app
+            .live_check_tx
+            .send(("https://example.com/video.mp4".to_string(), false));
+        app.poll_live_check_results();
+        assert!(!app.is_live);
+        assert!(!app.live_check_pending);
+    }
+
+    #[test]
+    fn test_live_playback_errors_are_not_capped_but_vod_errors_are() {
+        // Live: keep recovering past 3 attempts instead of
+        // stranding the stream paused.
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+        app.current_playing_url = Some("https://twitch.tv/example".to_string());
+        app.is_live = true;
+        app.live_check_pending = false;
+        app.video_loading = false;
+        app.is_paused = false;
+        for attempt in 1..=5 {
+            app.on_mpv_playback_error();
+            assert_eq!(app.recovery_attempts, attempt);
+            assert!(app.video_loading);
+            assert!(!app.is_paused);
+        }
+
+        // VOD: the 3-attempt cap still applies.
+        let mut vod = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+        vod.current_playing_url = Some("https://example.com/video.mp4".to_string());
+        vod.is_live = false;
+        vod.live_check_pending = false;
+        vod.video_loading = false;
+        vod.is_paused = false;
+        for attempt in 1..=3 {
+            vod.on_mpv_playback_error();
+            assert_eq!(vod.recovery_attempts, attempt);
+            assert!(vod.video_loading);
+        }
+        vod.on_mpv_playback_error();
+        assert_eq!(vod.recovery_attempts, 3);
+        assert!(!vod.video_loading);
+        assert!(vod.is_paused);
+    }
+
+    #[test]
+    fn test_live_stall_watchdog_reloads_after_sustained_buffering() {
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        // A live stream whose cache drains and stays stalled: the
+        // watchdog reloads it after 3s instead of waiting for mpv's
+        // own slow segment refetch.
+        app.current_playing_url = Some("https://twitch.tv/example".to_string());
+        app.is_live = true;
+        app.live_check_pending = false;
+        app.video_loading = false;
+        app.is_paused = false;
+        app.on_mpv_buffering(true);
+        assert!(app.live_buffering_since.is_some());
+
+        // A brief stall does not reload.
+        app.check_live_stall_recovery();
+        assert!(!app.video_loading);
+
+        // Sustained stall (5s): reload, in the current pause state.
+        app.live_buffering_since = Some(Instant::now() - Duration::from_secs(5));
+        app.check_live_stall_recovery();
+        assert!(app.video_loading);
+        assert!(app.last_live_stall_recovery.is_some());
+        assert!(!app.is_paused);
+
+        // Still stalled right after the reload finishes: throttled
+        // — no second reload until 15s have passed.
+        app.video_loading = false;
+        app.is_buffering = true;
+        app.check_live_stall_recovery();
+        assert!(!app.video_loading);
+
+        // After the throttle window, a still-stalled stream reloads again.
+        app.last_live_stall_recovery = Some(Instant::now() - Duration::from_secs(20));
+        app.check_live_stall_recovery();
+        assert!(app.video_loading);
+
+        // Buffering ending clears the watchdog.
+        app.video_loading = false;
+        app.on_mpv_buffering(false);
+        assert!(app.live_buffering_since.is_none());
+        assert!(!app.is_buffering);
+    }
+
+    #[test]
+    fn test_live_stall_watchdog_never_fires_for_vod() {
+        let mut vod = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        vod.current_playing_url = Some("https://example.com/video.mp4".to_string());
+        vod.is_live = false;
+        vod.live_check_pending = false;
+        vod.video_loading = false;
+        vod.is_paused = false;
+        // VOD buffering pauses the room by design and must not arm
+        // the watchdog.
+        vod.on_mpv_buffering(true);
+        assert!(vod.is_paused);
+        assert!(vod.live_buffering_since.is_none());
+
+        // Even a force-armed timestamp must not reload a VOD.
+        vod.live_buffering_since = Some(Instant::now() - Duration::from_secs(5));
+        vod.check_live_stall_recovery();
+        assert!(!vod.video_loading);
     }
 }
