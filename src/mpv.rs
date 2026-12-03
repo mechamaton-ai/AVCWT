@@ -281,6 +281,16 @@ pub struct MpvPlayer {
     pub time_pos: Option<f64>,
 }
 
+/// Full-quality yt-dlp format selector, used for VODs / non-live URLs.
+pub const VOD_YTDL_FORMAT: &str =
+    "(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best";
+/// Live-stream yt-dlp format selector, capped at 720p60. A live
+/// 1080p60 Twitch source runs ~8.6 Mbps and its 2s HLS segments take
+/// ~1.3-1.9s to download — barely faster than real time, so any
+/// hiccup starves mpv's cache and it stalls on paused-for-cache.
+/// 720p60 is roughly half that bitrate, giving the cache headroom.
+pub const LIVE_YTDL_FORMAT: &str = "(bestvideo[height<=720][fps<=60][dynamic_range=SDR][vcodec!^=av01]/bestvideo[height<=720][vcodec!^=av01])+bestaudio/best";
+
 impl MpvPlayer {
     pub fn new() -> Result<Self, String> {
         let api = LibMpvApi::load()?;
@@ -307,6 +317,11 @@ impl MpvPlayer {
             set_opt("input-vo-keyboard", "yes");
             set_opt("osc", "no");
             set_opt("cache", "yes");
+            // Keep ~20s of demuxer readahead so a slow live HLS
+            // segment does not immediately starve playback. On an old
+            // libmpv these options simply warn and are ignored.
+            set_opt("cache-secs", "20");
+            set_opt("demuxer-readahead-secs", "20");
             set_opt("keep-open", "yes");
             // Reconnect options belong on both layers: `stream-lavf-o`
             // covers streamed (live / non-seekable) inputs, which mpv
@@ -314,13 +329,21 @@ impl MpvPlayer {
             // HLS / lavf-demuxed inputs. Setting only one left live
             // Twitch/Kick HLS without a reconnect path on some libmpv
             // builds; setting both is harmless.
+            // `reconnect_delay_max` is the cap on ffmpeg's backoff
+            // between retries of a stalled segment/playlist fetch.
+            // At 5s, repeated failures stacked into the
+            // seconds-to-a-minute gaps seen on live streams (cache
+            // drains to 0, nothing is fetched for a long time, then
+            // playback resumes). 2s retries a stalled fetch sooner;
+            // the app-level stall watchdog is the backstop if the
+            // fetch still does not recover.
             set_opt(
                 "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2",
             );
             set_opt(
                 "demuxer-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2",
             );
             set_opt("ytdl", "yes");
             set_opt("script-opts", "ytdl_hook-ytdl_path=yt-dlp");
@@ -329,10 +352,7 @@ impl MpvPlayer {
                 "extractor-args=youtube:player_client=visionos",
             );
             set_opt("hwdec", "no");
-            set_opt(
-                "ytdl-format",
-                "(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best",
-            );
+            set_opt("ytdl-format", VOD_YTDL_FORMAT);
 
             let init_rc = (api.mpv_initialize)(handle);
             if init_rc < 0 {
@@ -492,6 +512,15 @@ impl MpvPlayer {
         self.set_property_str("cache", "yes");
         self.set_property_i64("demuxer-max-bytes", bytes_val);
         self.set_property_i64("demuxer-max-back-bytes", bytes_val);
+    }
+
+    /// Set the yt-dlp format selector for the next `play()` (see
+    /// `LIVE_YTDL_FORMAT` / `VOD_YTDL_FORMAT`). Must be called
+    /// before `play()` — mpv resolves the format when the URL is
+    /// loaded, so changing it afterwards has no effect on the stream
+    /// already playing.
+    pub fn set_ytdl_format(&self, format: &str) {
+        self.set_property_str("ytdl-format", format);
     }
 
     pub fn set_property_str(&self, prop: &str, value: &str) {
@@ -1058,16 +1087,28 @@ mod tests {
         );
         assert_eq!(
             player.get_property_string("ytdl-format").as_deref(),
-            Some("(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best")
+            Some(VOD_YTDL_FORMAT)
+        );
+        // The format helper switches to the 720p60-capped selector
+        // and back, before the next loadfile.
+        player.set_ytdl_format(LIVE_YTDL_FORMAT);
+        assert_eq!(
+            player.get_property_string("ytdl-format").as_deref(),
+            Some(LIVE_YTDL_FORMAT)
+        );
+        player.set_ytdl_format(VOD_YTDL_FORMAT);
+        assert_eq!(
+            player.get_property_string("ytdl-format").as_deref(),
+            Some(VOD_YTDL_FORMAT)
         );
         assert_eq!(player.get_property_string("hwdec").as_deref(), Some("no"));
         assert_eq!(
             player.get_property_string("stream-lavf-o").as_deref(),
-            Some("reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            Some("reconnect=1,reconnect_streamed=1,reconnect_delay_max=2")
         );
         assert_eq!(
             player.get_property_string("demuxer-lavf-o").as_deref(),
-            Some("reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            Some("reconnect=1,reconnect_streamed=1,reconnect_delay_max=2")
         );
         player.update_cache_size(250);
         player.set_volume(80.0);
