@@ -24,3 +24,8 @@ serde_json = "1"
 libloading = "0.8"
 log = "0.4"
 env_logger = "0.11"
+
+# Windows-only: plain-Rust HTTPS for downloading yt-dlp.exe / mpv-2.dll
+# (ureq + rustls). Keeps the Linux build and its dependency set untouched.
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "2", features = ["rustls"] }
