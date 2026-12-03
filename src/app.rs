@@ -95,6 +95,17 @@ pub struct SyncPlayApp {
     last_sync_time: f64,
     awaiting_sync_reload: bool,
     is_live: bool,
+    /// True while the async yt-dlp live check for the current URL is still
+    /// running. Until it answers, live-only behaviour must be assumed for
+    /// known live pages (Twitch/Kick channel URLs): yt-dlp can take many
+    /// seconds on a live HLS URL, and mpv starts buffering long before the
+    /// check returns. Treating "unknown" as "not live" used to pause the
+    /// room on the first HLS buffering event and strand it paused.
+    live_check_pending: bool,
+    /// True when the current paused state was forced by `on_mpv_buffering`.
+    /// Cleared by a manual Play/Pause. Used to resume a live stream that
+    /// was paused before its live check finished.
+    paused_by_buffering: bool,
     live_check_tx: Sender<(String, bool)>,
     live_check_rx: Receiver<(String, bool)>,
 }
@@ -189,6 +200,8 @@ impl SyncPlayApp {
             last_sync_time: 0.0,
             awaiting_sync_reload: false,
             is_live: false,
+            live_check_pending: false,
+            paused_by_buffering: false,
             live_check_tx,
             live_check_rx,
         }
@@ -264,6 +277,58 @@ impl SyncPlayApp {
         self.last_mouse_activity = Instant::now();
     }
 
+    /// Fast, offline heuristic for "this URL is a live channel page".
+    /// Twitch/Kick channel pages (`twitch.tv/<name>`, `kick.com/<name>`)
+    /// are live-or-offline, never VODs — VODs live under
+    /// `/videos/`, `/clip/` or `/video/`. YouTube live pages are
+    /// `/live/<id>`. Used only as an optimistic starting value until the
+    /// async yt-dlp check answers and corrects `is_live`.
+    fn looks_like_live_url(url: &str) -> bool {
+        let lower = url.to_ascii_lowercase();
+        let after_scheme = lower
+            .split("://")
+            .nth(1)
+            .unwrap_or(lower.as_str());
+        let (host, path) = match after_scheme.split_once('/') {
+            Some((h, p)) => (h, p),
+            None => (after_scheme, ""),
+        };
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let first_segment = segments.first().copied().unwrap_or("");
+        // Clips / VODs can appear as a second segment, e.g.
+        // `twitch.tv/<channel>/clip/<id>`.
+        let is_clip_or_vod = segments
+            .iter()
+            .any(|s| matches!(*s, "videos" | "video" | "clip" | "clips"));
+        match host {
+            "twitch.tv" => {
+                !first_segment.is_empty()
+                    && !is_clip_or_vod
+                    && !matches!(
+                        first_segment,
+                        "directory" | "settings" | "downloads"
+                    )
+            }
+            "kick.com" => {
+                !first_segment.is_empty()
+                    && !is_clip_or_vod
+                    && !matches!(first_segment, "categories" | "search")
+            }
+            "youtube.com" | "youtu.be" | "m.youtube.com" => {
+                path.starts_with("live/") || path.contains("/live")
+            }
+            _ => false,
+        }
+    }
+
+    /// Live, or live-check still pending. Buffering / error handling must
+    /// use this, not `is_live` alone: while the yt-dlp check is in flight
+    /// `is_live` is still `false`, even for a real live stream.
+    fn is_live_or_pending(&self) -> bool {
+        self.is_live || self.live_check_pending
+    }
+
     fn toggle_playback(&mut self) {
         if self.video_loading {
             self.video_loading = false;
@@ -271,6 +336,7 @@ impl SyncPlayApp {
             self.pending_pause_apply_at = None;
         }
         self.is_buffering = false;
+        self.paused_by_buffering = false;
         self.recovery_attempts = 0;
 
         let next = !self.is_paused;
@@ -452,7 +518,12 @@ impl SyncPlayApp {
         self.video_loading = true;
         self.is_buffering = false;
         self.recovery_attempts = 0;
-        self.is_live = false;
+        // Optimistically treat known live pages as live until yt-dlp
+        // answers; otherwise the first HLS buffering event (which arrives
+        // before the async check) pauses the room and never resumes.
+        self.is_live = Self::looks_like_live_url(&url);
+        self.live_check_pending = true;
+        self.paused_by_buffering = false;
         self.media_title = None;
         self.current_playing_url = Some(url.clone());
         self.current_time = 0.0;
@@ -503,6 +574,9 @@ impl SyncPlayApp {
                 let has_url = resume_url.is_some();
                 if let Some(ref url) = resume_url {
                     p.play(url);
+                    self.is_live = Self::looks_like_live_url(url);
+                    self.live_check_pending = true;
+                    self.paused_by_buffering = false;
                     check_is_live_async(url.clone(), self.live_check_tx.clone());
                 }
 
@@ -796,13 +870,14 @@ impl SyncPlayApp {
     fn on_mpv_buffering(&mut self, buffering: bool) {
         self.is_buffering = buffering;
         if buffering
-            && !self.is_live
+            && !self.is_live_or_pending()
             && !self.video_loading
             && self.pending_pause_apply_at.is_none()
             && !self.is_paused
         {
             info!("Player is buffering (paused-for-cache); pausing everyone in room");
             self.is_paused = true;
+            self.paused_by_buffering = true;
             self.pending_pause = None;
             self.pending_pause_apply_at = None;
             if let Some(ref mut player) = self.player {
@@ -839,13 +914,19 @@ impl SyncPlayApp {
                 return;
             }
             self.recovery_attempts += 1;
+            // Live streams: recover in the state they were in. Forcing a
+            // pause here used to strand a live HLS stream paused forever:
+            // `complete_video_loading` applies `pending_pause == Some(true)`
+            // immediately, and nothing ever unpaused it again.
+            let live = self.is_live_or_pending();
+            let target_pause = if live { self.is_paused } else { true };
             warn!(
-                "MPV reported playback error on {} (attempt {}); pausing room and recovering stream",
-                url, self.recovery_attempts
+                "MPV reported playback error on {} (attempt {}); recovering stream (paused={})",
+                url, self.recovery_attempts, target_pause
             );
             let was_playing = !self.is_paused;
-            self.recover_stream(&url, self.current_time, true);
-            if was_playing && self.ws_client.is_running() {
+            self.recover_stream(&url, self.current_time, target_pause);
+            if was_playing && !live && self.ws_client.is_running() {
                 self.ws_client
                     .send_message(SyncMessage::Pause { state: true });
                 self.ws_client
@@ -964,6 +1045,39 @@ impl SyncPlayApp {
         self.last_time_pos = Some(value);
     }
 
+    fn poll_live_check_results(&mut self) {
+        while let Ok((url, is_live)) = self.live_check_rx.try_recv() {
+            if self.current_playing_url.as_deref() == Some(url.as_str()) {
+                let was_live = self.is_live;
+                self.is_live = is_live;
+                self.live_check_pending = false;
+                info!("Livestream check for {}: is_live={}", url, is_live);
+                // The stream turned out to be live, but it was already
+                // paused by a buffering event that fired before this
+                // check returned. Resume it — a manual pause is never
+                // recorded as `paused_by_buffering`, so this cannot
+                // override something the user paused on purpose.
+                if is_live
+                    && !was_live
+                    && self.paused_by_buffering
+                    && !self.video_loading
+                    && self.is_paused
+                {
+                    info!("Live check finished late; resuming stream paused by buffering");
+                    self.paused_by_buffering = false;
+                    self.is_paused = false;
+                    self.pending_pause = Some(false);
+                    self.pending_pause_apply_at = None;
+                    self.apply_pending_pause();
+                    if self.ws_client.is_running() {
+                        self.ws_client
+                            .send_message(SyncMessage::Pause { state: false });
+                    }
+                }
+            }
+        }
+    }
+
     fn process_background_events(&mut self, ctx: &Context) {
         // Check delayed host auto-connect
         if let Some(deadline) = self.pending_host_connect_at {
@@ -986,12 +1100,7 @@ impl SyncPlayApp {
         }
 
         // Poll async yt-dlp live stream detection results
-        while let Ok((url, is_live)) = self.live_check_rx.try_recv() {
-            if self.current_playing_url.as_deref() == Some(url.as_str()) {
-                self.is_live = is_live;
-                info!("Livestream check for {}: is_live={}", url, is_live);
-            }
-        }
+        self.poll_live_check_results();
 
         // Poll WebSocket events
         let net_events = self.ws_client.poll_events();
@@ -3361,5 +3470,90 @@ mod tests {
         // Manual Play/Pause resets recovery attempts
         app.toggle_playback();
         assert_eq!(app.recovery_attempts, 0);
+    }
+
+    #[test]
+    fn test_live_url_heuristic() {
+        assert!(SyncPlayApp::looks_like_live_url(
+            "https://www.twitch.tv/summit1g"
+        ));
+        assert!(SyncPlayApp::looks_like_live_url("https://kick.com/xqc"));
+        assert!(SyncPlayApp::looks_like_live_url(
+            "https://www.youtube.com/live/abc123"
+        ));
+        // VODs / clips are not live channel pages
+        assert!(!SyncPlayApp::looks_like_live_url(
+            "https://www.twitch.tv/videos/123456789"
+        ));
+        assert!(!SyncPlayApp::looks_like_live_url(
+            "https://www.twitch.tv/summit1g/clip/abc"
+        ));
+        assert!(!SyncPlayApp::looks_like_live_url(
+            "https://www.youtube.com/watch?v=abc123"
+        ));
+        assert!(!SyncPlayApp::looks_like_live_url(
+            "https://example.com/video.mp4"
+        ));
+    }
+
+    #[test]
+    fn test_buffering_while_live_check_pending_does_not_pause() {
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        // This is the AppImage / Linux failure: yt-dlp takes seconds, so
+        // the live check is still pending when mpv first buffers HLS.
+        // Buffering must not pause the room while the answer is unknown.
+        app.current_playing_url = Some("https://twitch.tv/example".to_string());
+        app.is_live = false;
+        app.live_check_pending = true;
+        app.video_loading = false;
+        app.is_paused = false;
+        app.on_mpv_buffering(true);
+        assert!(app.is_buffering);
+        assert!(!app.is_paused);
+        assert!(!app.paused_by_buffering);
+
+        // And a playback error while live-or-pending must recover playing,
+        // not recover paused and strand the stream.
+        app.on_mpv_playback_error();
+        assert_eq!(app.recovery_attempts, 1);
+        assert!(app.video_loading);
+        assert_eq!(app.pending_pause, Some(false));
+        assert!(!app.is_paused);
+    }
+
+    #[test]
+    fn test_late_live_check_resumes_buffering_paused_stream() {
+        let mut app = SyncPlayApp {
+            player: None,
+            ..SyncPlayApp::new()
+        };
+
+        // VOD-style pause by buffering (live check already answered false
+        // at the time, or a URL the heuristic missed), then the check
+        // belatedly reports live: resume, instead of staying paused.
+        app.current_playing_url = Some("https://example.com/live".to_string());
+        app.is_live = false;
+        app.live_check_pending = true;
+        app.video_loading = false;
+        app.is_paused = false;
+        // Simulate the old path: buffering paused us before live was known.
+        app.live_check_pending = false;
+        app.on_mpv_buffering(true);
+        assert!(app.is_paused);
+        assert!(app.paused_by_buffering);
+
+        // Feed the live-check result through the real channel.
+        app.live_check_pending = true;
+        let _ = app
+            .live_check_tx
+            .send(("https://example.com/live".to_string(), true));
+        app.poll_live_check_results();
+        assert!(app.is_live);
+        assert!(!app.is_paused);
+        assert!(!app.paused_by_buffering);
     }
 }

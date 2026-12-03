@@ -308,8 +308,18 @@ impl MpvPlayer {
             set_opt("osc", "no");
             set_opt("cache", "yes");
             set_opt("keep-open", "yes");
+            // Reconnect options belong on both layers: `stream-lavf-o`
+            // covers streamed (live / non-seekable) inputs, which mpv
+            // otherwise never reconnects, and `demuxer-lavf-o` covers
+            // HLS / lavf-demuxed inputs. Setting only one left live
+            // Twitch/Kick HLS without a reconnect path on some libmpv
+            // builds; setting both is harmless.
             set_opt(
                 "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            );
+            set_opt(
+                "demuxer-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
             );
             set_opt("ytdl", "yes");
@@ -982,12 +992,18 @@ if (-not (Test-Path 'mpv-2.dll') -and -not (Test-Path 'libmpv-2.dll')) {
 /// Resolves the path to `yt-dlp` (or `yt-dlp.exe` on Windows) from candidate runtime directories,
 /// falling back to `"yt-dlp"` on the system `PATH`.
 pub fn resolve_ytdlp_executable() -> String {
-    if cfg!(target_os = "windows") {
-        for dir in candidate_runtime_dirs() {
-            let candidate = dir.join("yt-dlp.exe");
-            if candidate.is_file() {
-                return candidate.to_string_lossy().into_owned();
-            }
+    // On Linux this used to ignore bundled copies entirely and rely only
+    // on PATH, so an AppImage-bundled `yt-dlp` next to the executable was
+    // never used. Check candidate dirs on every platform first.
+    let bin_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    for dir in candidate_runtime_dirs() {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
         }
     }
     "yt-dlp".to_string()
@@ -1051,7 +1067,7 @@ mod tests {
         );
         assert_eq!(
             player.get_property_string("demuxer-lavf-o").as_deref(),
-            Some("")
+            Some("reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         );
         player.update_cache_size(250);
         player.set_volume(80.0);
