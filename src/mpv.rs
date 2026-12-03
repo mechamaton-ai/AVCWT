@@ -956,11 +956,14 @@ pub fn configure_runtime_environment() {
 
 /// On Windows, when `AVCWT.exe` is launched by double-clicking, automatically downloads
 /// `yt-dlp.exe` and `mpv-2.dll` next to the executable if they are not already present.
+///
+/// Downloads are done with plain Rust HTTPS (ureq + rustls) — no shell
+/// scripts, no external downloader. The previous implementation spawned a
+/// system shell to fetch the files, which is exactly the behaviour Windows
+/// Defender flags as a trojan downloader.
+/// Best effort, as before: any failure is logged and startup continues.
 #[cfg(target_os = "windows")]
 fn ensure_windows_dependencies() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
     let target_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -981,41 +984,213 @@ fn ensure_windows_dependencies() {
         return;
     }
 
-    let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-if (-not (Test-Path 'yt-dlp.exe')) {
-    Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile 'yt-dlp.exe'
-}
-if (-not (Test-Path 'mpv-2.dll') -and -not (Test-Path 'libmpv-2.dll')) {
-    $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases?per_page=10'
-    $asset = $null
-    foreach ($rel in $releases) {
-        $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-20.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
-        if ($asset) { break }
-    }
-    if ($asset) {
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'mpv-dev.7z'
-        if (Get-Command 7z -ErrorAction SilentlyContinue) {
-            7z e mpv-dev.7z '*mpv*.dll' -y | Out-Null
-        } elseif (Test-Path "$env:ProgramFiles\7-Zip\7z.exe") {
-            & "$env:ProgramFiles\7-Zip\7z.exe" e mpv-dev.7z '*mpv*.dll' -y | Out-Null
-        } else {
-            tar -xf mpv-dev.7z '*mpv*.dll'
+    if !has_ytdlp {
+        let dest = target_dir.join("yt-dlp.exe");
+        match download_file(YTDLP_DOWNLOAD_URL, &dest) {
+            Ok(()) => info!("Downloaded yt-dlp.exe to {}", dest.display()),
+            Err(e) => {
+                warn!("Failed to download yt-dlp.exe: {e}");
+                let _ = std::fs::remove_file(&dest);
+            }
         }
-        if ((Test-Path 'libmpv-2.dll') -and -not (Test-Path 'mpv-2.dll')) {
-            Move-Item -Force 'libmpv-2.dll' 'mpv-2.dll'
-        }
-        Remove-Item -Force 'mpv-dev.7z' -ErrorAction SilentlyContinue
     }
-}
-"#;
 
-    let _ = Command::new("powershell")
-        .current_dir(&target_dir)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    if !has_mpv_dll {
+        match download_mpv_dll(&target_dir) {
+            Ok(()) => info!("Downloaded mpv-2.dll to {}", target_dir.display()),
+            Err(e) => warn!("Failed to download mpv-2.dll: {e}"),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+#[cfg(target_os = "windows")]
+const MPV_RELEASES_URL: &str =
+    "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases?per_page=10";
+
+/// Download `url` (following redirects) to `dest` using ureq + rustls.
+/// Windows-only; the Linux build never compiles this.
+#[cfg(target_os = "windows")]
+fn download_file(url: &str, dest: &std::path::Path) -> Result<(), String> {
+    let mut reader = ureq::get(url)
+        .set("User-Agent", "AVCWT")
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_reader();
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Pick the mpv-dev .7z asset URL from a GitHub releases API payload:
+/// the first release whose assets contain a file named
+/// `mpv-dev-x86_64-20*.7z` that does not contain "v3" (same selection rule
+/// as the old implementation). Pure function, so it is unit-testable on
+/// any platform — the HTTP part stays Windows-only.
+// Only called by the Windows-only downloader (and the unit test), so it
+// would otherwise trip dead-code warnings on Linux.
+#[allow(dead_code)]
+fn select_mpv_dev_asset(releases: &serde_json::Value) -> Option<String> {
+    let list = releases.as_array()?;
+    for release in list {
+        let Some(assets) = release.get("assets").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        for asset in assets {
+            let Some(name) = asset.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if name.starts_with("mpv-dev-x86_64-20")
+                && name.ends_with(".7z")
+                && !name.contains("v3")
+            {
+                return asset
+                    .get("browser_download_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// Download the mpv-dev .7z from the latest matching GitHub release and
+/// extract the mpv dll(s) next to the executable. Windows-only.
+#[cfg(target_os = "windows")]
+fn download_mpv_dll(target_dir: &std::path::Path) -> Result<(), String> {
+    let body = ureq::get(MPV_RELEASES_URL)
+        .set("User-Agent", "AVCWT")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    let releases: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let asset_url = select_mpv_dev_asset(&releases)
+        .ok_or_else(|| "No matching mpv-dev asset found in GitHub releases".to_string())?;
+
+    let archive = target_dir.join("mpv-dev.7z");
+    download_file(&asset_url, &archive)?;
+    // If extraction fails, leave the .7z in place and report the error;
+    // the caller logs it and startup continues.
+    match extract_mpv_dlls(&archive, target_dir) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&archive);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Extract the mpv dll(s) from `archive` into `target_dir`.
+///
+/// Prefers `7z` (flat extract, as the old script did) and falls back to
+/// `tar` (bsdtar on Windows 10+, which reads .7z). `tar` preserves archive
+/// paths, so any dll found below `target_dir` afterwards is moved up to
+/// its root, and the directories the extraction created are removed.
+/// Runs the tool directly from Rust — no shell involved.
+#[cfg(target_os = "windows")]
+fn extract_mpv_dlls(
+    archive: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let archive_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mpv-dev.7z");
+
+    // Snapshot the directory first so extraction leftovers can be cleaned up.
+    let before: Vec<PathBuf> = std::fs::read_dir(target_dir)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+
+    let run = |exe: &str, args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+        Command::new(exe)
+            .args(args)
+            .current_dir(target_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    };
+
+    // 7z first: `7z e <archive> *mpv*.dll -y` extracts flat.
+    let seven_zip_ok = match run("7z", &["e", archive_name, "*mpv*.dll", "-y"]) {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    };
+    if !seven_zip_ok {
+        // Fall back to tar (bsdtar): `tar -xf <archive> *mpv*.dll`.
+        let tar_ok = match run("tar", &["-xf", archive_name, "*mpv*.dll"]) {
+            Ok(status) => status.success(),
+            Err(e) => return Err(format!("Failed to run tar: {e}")),
+        };
+        if !tar_ok {
+            return Err("Both 7z and tar failed to extract mpv-dev.7z".to_string());
+        }
+    }
+
+    // Move any mpv dll found below target_dir up to its root.
+    let mut found = Vec::new();
+    collect_mpv_dlls(target_dir, &mut found, 0);
+    for dll in &found {
+        if let Some(name) = dll.file_name() {
+            let dest = target_dir.join(name);
+            if dll != &dest {
+                let _ = std::fs::rename(dll, &dest);
+            }
+        }
+    }
+
+    // Remove directories the extraction created (anything not present before).
+    for entry in std::fs::read_dir(target_dir)
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        if entry.is_dir() && !before.contains(&entry) {
+            let _ = std::fs::remove_dir_all(&entry);
+        }
+    }
+
+    // libmpv-2.dll is renamed to mpv-2.dll, as before.
+    let libmpv = target_dir.join("libmpv-2.dll");
+    let mpv = target_dir.join("mpv-2.dll");
+    if libmpv.is_file() && !mpv.is_file() {
+        let _ = std::fs::rename(&libmpv, &mpv);
+    }
+
+    if mpv.is_file() || libmpv.is_file() || target_dir.join("mpv-1.dll").is_file() {
+        Ok(())
+    } else {
+        Err("No mpv dll found after extracting mpv-dev.7z".to_string())
+    }
+}
+
+/// Recursively collect files named `*mpv*.dll` under `dir` (depth-limited).
+#[cfg(target_os = "windows")]
+fn collect_mpv_dlls(dir: &std::path::Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_mpv_dlls(&path, out, depth + 1);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mpv") && lower.ends_with(".dll") {
+                out.push(path);
+            }
+        }
+    }
 }
 
 /// Resolves the path to `yt-dlp` (or `yt-dlp.exe` on Windows) from candidate runtime directories,
@@ -1116,6 +1291,80 @@ mod tests {
         player.set_audio_track(None);
         player.set_subtitle_track(None);
         let _events = player.poll_events();
+    }
+
+    #[test]
+    fn test_select_mpv_dev_asset() {
+        // First release has only a v3 asset and a .zip — both must be
+        // skipped; the matching asset in the second release wins.
+        let payload = serde_json::json!([
+            {
+                "assets": [
+                    {
+                        "name": "mpv-dev-x86_64-v3-20251201-git-abcdef.7z",
+                        "browser_download_url": "https://example.com/v3.7z"
+                    },
+                    {
+                        "name": "mpv-dev-x86_64-20251201-git-abcdef.zip",
+                        "browser_download_url": "https://example.com/not-7z.zip"
+                    }
+                ]
+            },
+            {
+                "assets": [
+                    {
+                        "name": "mpv-dev-x86_64-20251201-git-abcdef.7z",
+                        "browser_download_url": "https://example.com/mpv-dev.7z"
+                    },
+                    {
+                        "name": "mpv-x86_64-20251201.7z",
+                        "browser_download_url": "https://example.com/other.7z"
+                    }
+                ]
+            },
+            { "assets": [] },
+            { "tag_name": "no-assets-here" }
+        ]);
+        assert_eq!(
+            select_mpv_dev_asset(&payload).as_deref(),
+            Some("https://example.com/mpv-dev.7z")
+        );
+
+        // A matching asset in the first release wins outright.
+        let first_wins = serde_json::json!([
+            {
+                "assets": [
+                    {
+                        "name": "mpv-dev-x86_64-20250115-git-123456.7z",
+                        "browser_download_url": "https://example.com/first.7z"
+                    }
+                ]
+            },
+            {
+                "assets": [
+                    {
+                        "name": "mpv-dev-x86_64-20250201-git-999999.7z",
+                        "browser_download_url": "https://example.com/second.7z"
+                    }
+                ]
+            }
+        ]);
+        assert_eq!(
+            select_mpv_dev_asset(&first_wins).as_deref(),
+            Some("https://example.com/first.7z")
+        );
+
+        // Nothing matching anywhere -> None.
+        assert_eq!(
+            select_mpv_dev_asset(&serde_json::json!([])),
+            None
+        );
+        assert_eq!(
+            select_mpv_dev_asset(&serde_json::json!([
+                {"assets": [{"name": "mpv-dev-x86_64-v3-20250101-git-abc.7z", "browser_download_url": "https://example.com/v3.7z"}]}
+            ])),
+            None
+        );
     }
 }
 
