@@ -1,6 +1,10 @@
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -279,17 +283,52 @@ pub struct MpvPlayer {
     buffer_size: (usize, usize),
     pub pause: bool,
     pub time_pos: Option<f64>,
+    /// yt-dlp child feeding the current live stream through a pipe
+    /// (Unix live playback only). Kept alive while mpv reads from
+    /// `fd://<n>`; killed on stop / new play / drop so no orphaned
+    /// yt-dlp keeps downloading after playback moves on.
+    #[cfg(unix)]
+    live_pipe: Option<LivePipe>,
 }
 
-/// Full-quality yt-dlp format selector, used for VODs / non-live URLs.
+/// Full-quality yt-dlp format selector, used for every URL (live
+/// and VOD alike). A 720p60 cap on live streams was tried (PR #38)
+/// and reverted: the user reported it made no difference — the
+/// Linux cache still drained to 0 and refilled slowly — so the
+/// segment fetch itself, not the bitrate, is the bottleneck.
+/// Live streams therefore go back to full quality (up to 1080p60
+/// source).
 pub const VOD_YTDL_FORMAT: &str =
     "(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best";
-/// Live-stream yt-dlp format selector, capped at 720p60. A live
-/// 1080p60 Twitch source runs ~8.6 Mbps and its 2s HLS segments take
-/// ~1.3-1.9s to download — barely faster than real time, so any
-/// hiccup starves mpv's cache and it stalls on paused-for-cache.
-/// 720p60 is roughly half that bitrate, giving the cache headroom.
-pub const LIVE_YTDL_FORMAT: &str = "(bestvideo[height<=720][fps<=60][dynamic_range=SDR][vcodec!^=av01]/bestvideo[height<=720][vcodec!^=av01])+bestaudio/best";
+
+/// A yt-dlp child process whose stdout is the live stream mpv reads
+/// from via `fd://<n>`. The `ChildStdout` is kept alive for as long
+/// as mpv is reading: dropping it would close the read end and
+/// starve playback. mpv's plain `fd://` does not close the fd
+/// after use (that is what `fdclose://` is for), so ownership
+/// stays here and `stop_live_pipe` closes it.
+#[cfg(unix)]
+struct LivePipe {
+    child: Child,
+    stdout: Option<std::process::ChildStdout>,
+}
+
+/// Build the mpv URL for a pipe read end (`fd://<n>`). Pure
+/// function, unit-testable without libmpv.
+#[cfg(unix)]
+fn pipe_fd_url(fd: std::os::unix::io::RawFd) -> String {
+    format!("fd://{fd}")
+}
+
+/// Kill a live-pipe child and drop its stdout (best effort, never
+/// panics). The read end is closed by dropping it, so a killed
+/// yt-dlp cannot keep the pipe — or the download — alive.
+#[cfg(unix)]
+fn kill_live_pipe(pipe: &mut LivePipe) {
+    let _ = pipe.child.kill();
+    let _ = pipe.child.wait();
+    pipe.stdout.take();
+}
 
 impl MpvPlayer {
     pub fn new() -> Result<Self, String> {
@@ -424,6 +463,8 @@ impl MpvPlayer {
                 buffer_size: (0, 0),
                 pause: true,
                 time_pos: None,
+                #[cfg(unix)]
+                live_pipe: None,
             })
         }
     }
@@ -441,12 +482,85 @@ impl MpvPlayer {
         }
     }
 
-    pub fn play(&self, url: &str) {
+    pub fn play(&mut self, url: &str) {
+        // A normal load replaces whatever was playing: stop a
+        // live-pipe yt-dlp child from the previous stream first,
+        // or it would keep downloading with nobody reading.
+        #[cfg(unix)]
+        self.stop_live_pipe();
         self.command(&["loadfile", url, "replace"]);
     }
 
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        #[cfg(unix)]
+        self.stop_live_pipe();
         self.command(&["stop"]);
+    }
+
+    /// Play a live URL through a yt-dlp pipe (Unix only). Spawns
+    /// `yt-dlp -f <uncapped selector> -o - --no-part --quiet
+    /// --no-warnings <url>` with stdout piped, and loads
+    /// `fd://<n>` into mpv, where <n> is the raw fd of the
+    /// child's stdout. yt-dlp downloads HLS segments with its own
+    /// HTTP client (persistent connections, retries) and writes a
+    /// continuous stream, so mpv's cache fills from the pipe at
+    /// yt-dlp's speed instead of ffmpeg's HLS demuxer stalling
+    /// per segment. Returns `false` if yt-dlp could not be
+    /// spawned — the caller falls back to the ytdl path.
+    /// Any previous live pipe is stopped first.
+    #[cfg(unix)]
+    pub fn play_live_pipe(&mut self, url: &str) -> bool {
+        self.stop_live_pipe();
+        let ytdlp = resolve_ytdlp_executable();
+        let mut cmd = Command::new(&ytdlp);
+        cmd.args([
+            "-f",
+            VOD_YTDL_FORMAT,
+            "-o",
+            "-",
+            "--no-part",
+            "--quiet",
+            "--no-warnings",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                warn!("Failed to spawn yt-dlp for live pipe on {url}: {e}");
+                return false;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            warn!("yt-dlp child for {url} has no piped stdout");
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let fd = stdout.as_raw_fd();
+        let pipe_url = pipe_fd_url(fd);
+        self.live_pipe = Some(LivePipe {
+            child,
+            stdout: Some(stdout),
+        });
+        info!("Live pipe: yt-dlp streaming {url} via {pipe_url}");
+        // NB: load directly via `command`, not `play()`: `play()`
+        // stops any live pipe first, which would kill the pipe we
+        // have just started.
+        self.command(&["loadfile", &pipe_url, "replace"]);
+        true
+    }
+
+    /// Stop the live yt-dlp pipe, if any: kill the child and drop
+    /// its stdout so no orphaned yt-dlp keeps downloading. Best
+    /// effort; never panics. No-op when no pipe is running.
+    #[cfg(unix)]
+    pub fn stop_live_pipe(&mut self) {
+        if let Some(mut pipe) = self.live_pipe.take() {
+            kill_live_pipe(&mut pipe);
+        }
     }
 
     pub fn set_pause(&mut self, paused: bool) {
@@ -515,10 +629,9 @@ impl MpvPlayer {
     }
 
     /// Set the yt-dlp format selector for the next `play()` (see
-    /// `LIVE_YTDL_FORMAT` / `VOD_YTDL_FORMAT`). Must be called
-    /// before `play()` — mpv resolves the format when the URL is
-    /// loaded, so changing it afterwards has no effect on the stream
-    /// already playing.
+    /// `VOD_YTDL_FORMAT`). Must be called before `play()` — mpv
+    /// resolves the format when the URL is loaded, so changing it
+    /// afterwards has no effect on the stream already playing.
     pub fn set_ytdl_format(&self, format: &str) {
         self.set_property_str("ytdl-format", format);
     }
@@ -868,6 +981,11 @@ impl MpvPlayer {
 
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
+        // Kill a live-pipe yt-dlp child before destroying the mpv
+        // handle: mpv may still be reading from the pipe, and the
+        // child must not outlive the player.
+        #[cfg(unix)]
+        self.stop_live_pipe();
         unsafe {
             if !self.render_ctx.is_null() {
                 (self.api.mpv_render_context_free)(self.render_ctx);
@@ -1264,13 +1382,8 @@ mod tests {
             player.get_property_string("ytdl-format").as_deref(),
             Some(VOD_YTDL_FORMAT)
         );
-        // The format helper switches to the 720p60-capped selector
-        // and back, before the next loadfile.
-        player.set_ytdl_format(LIVE_YTDL_FORMAT);
-        assert_eq!(
-            player.get_property_string("ytdl-format").as_deref(),
-            Some(LIVE_YTDL_FORMAT)
-        );
+        // The format helper round-trips the (uncapped) selector
+        // before the next loadfile.
         player.set_ytdl_format(VOD_YTDL_FORMAT);
         assert_eq!(
             player.get_property_string("ytdl-format").as_deref(),
@@ -1365,6 +1478,36 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_pipe_fd_url_format() {
+        assert_eq!(pipe_fd_url(7), "fd://7");
+        assert_eq!(pipe_fd_url(0), "fd://0");
+        assert_eq!(pipe_fd_url(123), "fd://123");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_kill_live_pipe_stops_dummy_child() {
+        // A harmless `sleep` stands in for yt-dlp: no network,
+        // no libmpv, just a child with a piped stdout.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sleep should spawn");
+        assert!(child.try_wait().expect("try_wait").is_none());
+        let stdout = child.stdout.take();
+        let mut pipe = LivePipe { child, stdout };
+        kill_live_pipe(&mut pipe);
+        assert!(pipe.stdout.is_none());
+        assert!(pipe
+            .child
+            .try_wait()
+            .expect("try_wait after kill")
+            .is_some());
     }
 }
 
