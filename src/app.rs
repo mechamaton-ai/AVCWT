@@ -340,16 +340,40 @@ impl SyncPlayApp {
         self.is_live || self.live_check_pending
     }
 
-    /// yt-dlp format selector for a URL: the 720p60-capped live
-    /// selector for live-looking URLs, full quality for everything
-    /// else. The optimistic heuristic is the signal here — the async
-    /// yt-dlp live check has not answered yet at play time.
-    fn ytdl_format_for_url(url: &str) -> &'static str {
-        if Self::looks_like_live_url(url) {
-            crate::mpv::LIVE_YTDL_FORMAT
-        } else {
-            crate::mpv::VOD_YTDL_FORMAT
+    /// yt-dlp format selector for a URL: the uncapped full-quality
+    /// selector for every URL, live or VOD. The 720p60 live cap from
+    /// PR #38 was reverted — the user reported it made no
+    /// difference, so live streams go back to 1080p. (The parameter
+    /// is kept so the per-play `set_ytdl_format` call sites and the
+    /// tests keep working unchanged if a live-specific selector is
+    /// ever reintroduced.)
+    fn ytdl_format_for_url(_url: &str) -> &'static str {
+        crate::mpv::VOD_YTDL_FORMAT
+    }
+
+    /// Whether a URL should be played through the yt-dlp pipe on
+    /// this platform: live-looking URLs on Unix only. Windows keeps
+    /// the ytdl path (its bundled mpv-2.dll fetches HLS fine), and
+    /// VODs keep the ytdl path everywhere. Both paths use the same
+    /// uncapped full-quality selector (up to 1080p60 source).
+    fn use_live_pipe(url: &str) -> bool {
+        cfg!(unix) && Self::looks_like_live_url(url)
+    }
+
+    /// Load `url` into the player: live URLs on Unix go through the
+    /// yt-dlp pipe (bypassing mpv/ffmpeg's HLS demuxer); anything
+    /// else uses the normal ytdl path. If the pipe spawn fails,
+    /// fall back to the ytdl path so playback still attempts the
+    /// old way instead of failing outright.
+    fn load_url_into_player(player: &mut MpvPlayer, url: &str) {
+        #[cfg(unix)]
+        {
+            if Self::use_live_pipe(url) && player.play_live_pipe(url) {
+                return;
+            }
         }
+        player.set_ytdl_format(Self::ytdl_format_for_url(url));
+        player.play(url);
     }
 
     fn toggle_playback(&mut self) {
@@ -431,8 +455,7 @@ impl SyncPlayApp {
 
         if let Some(ref mut player) = self.player {
             player.set_pause(true);
-            player.set_ytdl_format(Self::ytdl_format_for_url(url));
-            player.play(url);
+            Self::load_url_into_player(player, url);
         }
     }
 
@@ -563,8 +586,7 @@ impl SyncPlayApp {
         if let Some(ref mut player) = self.player {
             player.set_pause(true);
             player.stop();
-            player.set_ytdl_format(Self::ytdl_format_for_url(&url));
-            player.play(&url);
+            Self::load_url_into_player(player, &url);
         }
 
         check_is_live_async(url.clone(), self.live_check_tx.clone());
@@ -600,8 +622,7 @@ impl SyncPlayApp {
 
                 let has_url = resume_url.is_some();
                 if let Some(ref url) = resume_url {
-                    p.set_ytdl_format(Self::ytdl_format_for_url(url));
-                    p.play(url);
+                    Self::load_url_into_player(&mut p, url);
                     self.is_live = Self::looks_like_live_url(url);
                     self.live_check_pending = true;
                     self.paused_by_buffering = false;
@@ -720,7 +741,7 @@ impl SyncPlayApp {
             self.selected_playlist_idx = Some(idx);
         } else if !self.playlist.is_empty() {
             if playing_url.is_some() {
-                if let Some(ref player) = self.player {
+                if let Some(ref mut player) = self.player {
                     player.stop();
                 }
                 self.current_playing_url = None;
@@ -729,7 +750,7 @@ impl SyncPlayApp {
             let first = self.playlist[0].clone();
             self.play_url(first, true);
         } else {
-            if let Some(ref player) = self.player {
+            if let Some(ref mut player) = self.player {
                 player.stop();
             }
             self.current_playing_url = None;
@@ -986,6 +1007,30 @@ impl SyncPlayApp {
     }
 
     fn on_mpv_eof_reached(&mut self) {
+        // A live stream ending within its first seconds almost
+        // certainly did not really end — e.g. a yt-dlp pipe that
+        // died on startup (YouTube live needs ffmpeg to mux, a
+        // stillborn extraction, …). Retry it instead of skipping
+        // to the next playlist item.
+        if self.is_live_or_pending() && self.current_time < 10.0 {
+            if let Some(url) = self.current_playing_url.clone() {
+                // Cap the retries: a pipe that keeps dying on
+                // startup must not spin an endless reload loop.
+                // (A successful load resets recovery_attempts.)
+                if self.recovery_attempts < 3 {
+                    warn!(
+                        "Live stream ended after {:.1}s on {}; recovering stream (attempt {})",
+                        self.current_time,
+                        url,
+                        self.recovery_attempts + 1
+                    );
+                    self.recovery_attempts += 1;
+                    let target_pause = self.is_paused;
+                    self.recover_stream(&url, self.current_time, target_pause);
+                    return;
+                }
+            }
+        }
         if !self.is_live
             && self.current_duration > 10.0
             && self.current_time > 1.0
@@ -3690,23 +3735,24 @@ mod tests {
     }
 
     #[test]
-    fn test_live_urls_get_720p_format_and_vods_keep_full_quality() {
-        // Live channel pages get the 720p60-capped selector so a
-        // ~8.6 Mbps 1080p60 source cannot starve mpv's cache.
+    fn test_live_and_vod_urls_use_uncapped_format() {
+        // The 720p60 live cap (PR #38) was reverted: the user
+        // reported it made no difference, so live channel pages get
+        // the same uncapped selector as VODs — full quality up to
+        // 1080p60 source.
         assert_eq!(
             SyncPlayApp::ytdl_format_for_url("https://www.twitch.tv/summit1g"),
-            crate::mpv::LIVE_YTDL_FORMAT
+            crate::mpv::VOD_YTDL_FORMAT
         );
         assert_eq!(
             SyncPlayApp::ytdl_format_for_url("https://kick.com/xqc"),
-            crate::mpv::LIVE_YTDL_FORMAT
+            crate::mpv::VOD_YTDL_FORMAT
         );
         assert_eq!(
             SyncPlayApp::ytdl_format_for_url("https://www.youtube.com/live/abc123"),
-            crate::mpv::LIVE_YTDL_FORMAT
+            crate::mpv::VOD_YTDL_FORMAT
         );
-        assert!(crate::mpv::LIVE_YTDL_FORMAT.contains("height<=720"));
-        assert!(crate::mpv::LIVE_YTDL_FORMAT.contains("fps<=60"));
+        assert!(!crate::mpv::VOD_YTDL_FORMAT.contains("height<="));
         // VODs / clips / plain files keep the uncapped selector.
         assert_eq!(
             SyncPlayApp::ytdl_format_for_url("https://www.twitch.tv/videos/123456789"),
@@ -3724,6 +3770,28 @@ mod tests {
             crate::mpv::VOD_YTDL_FORMAT,
             "(bestvideo[dynamic_range=SDR][vcodec!^=av01]/bestvideo[vcodec!^=av01])+bestaudio/best"
         );
+    }
+
+    #[test]
+    fn test_live_pipe_selection() {
+        // The pipe path is Unix-only; on Windows every URL keeps ytdl.
+        // Both paths use the same uncapped selector (up to 1080p60).
+        assert_eq!(
+            SyncPlayApp::use_live_pipe("https://www.twitch.tv/summit1g"),
+            cfg!(unix)
+        );
+        assert_eq!(
+            SyncPlayApp::use_live_pipe("https://kick.com/xqc"),
+            cfg!(unix)
+        );
+        assert_eq!(
+            SyncPlayApp::use_live_pipe("https://www.youtube.com/live/abc123"),
+            cfg!(unix)
+        );
+        assert!(!SyncPlayApp::use_live_pipe(
+            "https://www.twitch.tv/videos/123456789"
+        ));
+        assert!(!SyncPlayApp::use_live_pipe("https://example.com/video.mp4"));
     }
 
     #[test]
