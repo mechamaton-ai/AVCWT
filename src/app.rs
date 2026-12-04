@@ -352,12 +352,35 @@ impl SyncPlayApp {
     }
 
     /// Whether a URL should be played through the yt-dlp pipe on
-    /// this platform: live-looking URLs on Unix only. Windows keeps
-    /// the ytdl path (its bundled mpv-2.dll fetches HLS fine), and
-    /// VODs keep the ytdl path everywhere. Both paths use the same
-    /// uncapped full-quality selector (up to 1080p60 source).
+    /// this platform: live Twitch/Kick channel pages on Unix only.
+    /// Windows keeps the ytdl path (its bundled mpv-2.dll fetches
+    /// HLS fine), and VODs keep the ytdl path everywhere.
+    ///
+    /// YouTube live is deliberately excluded even though it looks
+    /// live: Twitch/Kick serve a single already-muxed stream, so
+    /// yt-dlp can pour it straight into the pipe. YouTube serves
+    /// separate video+audio tracks, so the pipe would have to
+    /// download both and ffmpeg-mux them into stdout before mpv
+    /// sees a byte — measured here, yt-dlp wrote 0 bytes to the
+    /// pipe in its first 20s while it fetched and merged. mpv
+    /// plays the few seconds it managed to buffer, then the cache
+    /// runs out. YouTube live therefore stays on the ytdl path,
+    /// as it was before the pipe (PR #40), where mpv reads the
+    /// yt-dlp-extracted stream directly.
     fn use_live_pipe(url: &str) -> bool {
-        cfg!(unix) && Self::looks_like_live_url(url)
+        if !cfg!(unix) || !Self::looks_like_live_url(url) {
+            return false;
+        }
+        let lower = url.to_ascii_lowercase();
+        let host = lower
+            .split("://")
+            .nth(1)
+            .unwrap_or(lower.as_str())
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        matches!(host, "twitch.tv" | "kick.com")
     }
 
     /// Load `url` into the player: live URLs on Unix go through the
@@ -3784,10 +3807,16 @@ mod tests {
             SyncPlayApp::use_live_pipe("https://kick.com/xqc"),
             cfg!(unix)
         );
-        assert_eq!(
-            SyncPlayApp::use_live_pipe("https://www.youtube.com/live/abc123"),
-            cfg!(unix)
-        );
+        // YouTube live stays on the ytdl path even on Unix: its
+        // separate video+audio tracks have to be ffmpeg-muxed into
+        // the pipe, which starves mpv's cache (see use_live_pipe).
+        // It must still *look* live so is_live detection is right.
+        assert!(!SyncPlayApp::use_live_pipe(
+            "https://www.youtube.com/live/abc123"
+        ));
+        assert!(SyncPlayApp::looks_like_live_url(
+            "https://www.youtube.com/live/abc123"
+        ));
         assert!(!SyncPlayApp::use_live_pipe(
             "https://www.twitch.tv/videos/123456789"
         ));
